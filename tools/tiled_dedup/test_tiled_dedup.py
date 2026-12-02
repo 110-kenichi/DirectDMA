@@ -293,11 +293,14 @@ class DedupTest(unittest.TestCase):
     def test_default(self):
         self.run_tool()
         # 0=2 (ワン設定も同じ)、6=10 (アニメ設定も同じ) がまとまる。7 はワン設定、9 はプロパティ、11 は当たり判定が違うので別
-        self.assertEqual(tileset_counts(os.path.join(self.fx.dir, "gfx", "tiles_opt.tsx")), 10)
+        # 10 枚 → 横 4 枚で 3 行。Tiled と同じく最後の行の空き 2 枚も tilecount に含める
+        self.assertEqual(tileset_counts(os.path.join(self.fx.dir, "gfx", "tiles_opt.tsx")), 12)
+        self.assertEqual(Image.open(os.path.join(self.fx.dir, "gfx", "tiles_opt.png")).size,
+                         (2 * 1 + 4 * 8 + 3 * 2, 2 * 1 + 3 * 8 + 2 * 2))
         root = ET.parse(os.path.join(self.fx.dir, "stage1_opt.tmx")).getroot()
         pal = root.findall("tileset")[1]
-        self.assertEqual(pal.get("tilecount"), "3")
-        self.assertEqual(root.findall("tileset")[1].get("firstgid"), "11")
+        self.assertEqual(pal.get("tilecount"), "5")  # 3 枚 + 空き 2 枚
+        self.assertEqual(root.findall("tileset")[1].get("firstgid"), "13")
         img = Image.open(os.path.join(self.fx.dir, "gfx", "pal_opt.png"))
         self.assertEqual(img.mode, "P")
         self.assertEqual(img.info.get("transparency"), 0)
@@ -349,6 +352,16 @@ class DedupTest(unittest.TestCase):
         self.assertIn("画像に入るタイルは 12 枚", str(cm.exception))
         self.assertIn("--clear-invalid", str(cm.exception))
         self.assertEqual(tiled_dedup.run([path, "--clear-invalid"]), 0)
+
+    def test_stale_tilecount_in_tsx(self):
+        # PNG に描き足したが .tsx が古いまま (tilecount=8 columns=2) のケース。
+        # Tiled は画像サイズから 12 枚として表示するので、ID 8〜11 も有効なタイル。
+        tsx = os.path.join(self.fx.dir, "gfx", "tiles.tsx")
+        with open(tsx) as f:
+            text = f.read()
+        with open(tsx, "w") as f:
+            f.write(text.replace('tilecount="12" columns="4"', 'tilecount="8" columns="2"'))
+        self.run_tool()  # 元の見た目 (12 枚として描画) と一致すること
 
     def test_compose_table(self):
         # 単位元

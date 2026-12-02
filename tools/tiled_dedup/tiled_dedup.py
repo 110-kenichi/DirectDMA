@@ -297,14 +297,15 @@ class Tileset:
         step_x, step_y = self.tw + self.spacing, self.th + self.spacing
         fit_cols = max(0, (w - self.margin + self.spacing) // step_x)
         fit_rows = max(0, (h - self.margin + self.spacing) // step_y)
-        self.columns = int(self.elem.get("columns", "0")) or fit_cols
-        self.columns = min(self.columns, fit_cols) or fit_cols
-        fit = self.columns * fit_rows
+        # Tiled と同じく、.tsx の tilecount / columns ではなく実際の画像サイズから切り出す
+        # (PNG を描き足したあと .tsx が保存し直されていないと、記載の値は古いままになる)
+        self.columns = fit_cols
+        self.count = fit_cols * fit_rows
         declared = self.elem.get("tilecount")
-        self.count = min(int(declared), fit) if declared else fit
-        if declared and int(declared) > fit:
-            warn("%s: tilecount=%s ですが画像には %d 枚しか入りません"
-                 % (self.label, declared, fit))
+        if declared and int(declared) != self.count:
+            warn("%s: .tsx の記載は tilecount=%s ですが、画像からは %d 枚切り出せます。"
+                 "Tiled と同じく画像の %d 枚として扱います"
+                 % (self.label, declared, self.count, self.count))
         cmp_sheet = normalize_for_compare(sheet)
         self.tiles, self.cmp_tiles = [], []
         for i in range(self.count):
@@ -557,7 +558,9 @@ class Tileset:
                     if k in ("transparency", "icc_profile", "dpi", "gamma")}
         self.out_image = out
 
-        self.elem.set("tilecount", str(n))
+        # Tiled は画像の格子ぶん (最後の行の空きも含む) をタイルとして扱うので、それに合わせる
+        self.new_span = cols * rows
+        self.elem.set("tilecount", str(self.new_span))
         self.elem.set("columns", str(cols))
         self.image_elem.set("width", str(w))
         self.image_elem.set("height", str(h))
@@ -717,7 +720,7 @@ class TiledMap:
         for firstgid, ts, te in self.tilesets:
             new_first[id(ts)] = next_gid
             te.set("firstgid", str(next_gid))
-            next_gid += ts.new_count if ts.mapping is not None else ts.span()
+            next_gid += ts.new_span if ts.mapping is not None else ts.span()
             if ts.mapping is not None and ts.tsx_path:
                 te.set("source", to_posix_rel(ts.out_tsx_path, os.path.dirname(out_path)))
             if ts.mapping is not None and not ts.tsx_path:
