@@ -332,6 +332,24 @@ class DedupTest(unittest.TestCase):
         paths = tiled_dedup.collect_inputs([self.fx.dir], "_opt", False)
         self.assertEqual(sorted(os.path.basename(p) for p in paths), ["stage1.tmx", "stage2.tmx"])
 
+    def test_out_of_range_gid(self):
+        # 画像に入っていないタイル番号 (tiles は 12 枚なので ID 12 以降は無い) を使うマップ
+        path = self.fx.maps[0]
+        with open(path) as f:
+            text = f.read()
+        text = text.replace('<object id="2" gid="12"', '<object id="2" gid="12"', 1)
+        text = text.replace('<tileset firstgid="13" name="pal"', '<tileset firstgid="20" name="pal"')
+        # firstgid をずらして、tiles.tsx の ID 12〜18 (範囲外) を使うマスを作る
+        text = text.replace('encoding="csv">\n', 'encoding="csv">\n15,', 1)
+        text = text.replace('compression="zlib">', 'compression="zlib" x="">', 1)
+        with open(path, "w") as f:
+            f.write(text.replace(' x="">', '>'))
+        with self.assertRaises(tiled_dedup.ToolError) as cm:
+            tiled_dedup.run([path, "--dry-run"])
+        self.assertIn("画像に入るタイルは 12 枚", str(cm.exception))
+        self.assertIn("--clear-invalid", str(cm.exception))
+        self.assertEqual(tiled_dedup.run([path, "--clear-invalid"]), 0)
+
     def test_compose_table(self):
         # 単位元
         for f in range(8):

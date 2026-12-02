@@ -248,6 +248,8 @@ class Tileset:
         self.used = set()
         self.used_by_object = set()
         self.in_hex_map = False
+        self.invalid = {}       # (マップ名, レイヤー名) -> 範囲外のマス数
+        self.invalid_max = -1
         # 処理結果
         self.mapping = None   # 旧ID -> (代表の番号, 変換)
         self.new_index = None  # 代表の番号 -> 新ID (削除なら None)
@@ -580,6 +582,7 @@ class TiledMap:
         if self.root.tag != "map":
             raise ToolError("%s は Tiled のマップではありません" % path)
         self.orientation = self.root.get("orientation", "orthogonal")
+        self.clear_invalid = False
         self.tilesets = []  # [(firstgid, Tileset, <tileset> 要素 in map)]
         for i, te in enumerate(self.root.findall("tileset")):
             firstgid = int(te.get("firstgid"))
@@ -642,12 +645,26 @@ class TiledMap:
         for _, ts, _ in self.tilesets:
             if hexmap:
                 ts.in_hex_map = True
+        mapname = os.path.basename(self.path)
+
+        def check(ts, local, where):
+            if ts.processable:
+                ts.load_image()
+                if local >= ts.count:
+                    key = (mapname, where)
+                    ts.invalid[key] = ts.invalid.get(key, 0) + 1
+                    ts.invalid_max = max(ts.invalid_max, local)
+                    return False
+            return True
+
         for layer in self.tile_layers():
+            where = "レイヤー「%s」" % layer.get("name", "")
             for block in gid_blocks_of_layer(layer):
                 for gid in block.gids:
                     if gid & GID_MASK:
                         ts, local, _ = self.resolve(gid)
-                        ts.used.add(local)
+                        if check(ts, local, where):
+                            ts.used.add(local)
         templates = 0
         for obj in self.tile_objects():
             if obj.get("template"):
@@ -655,8 +672,9 @@ class TiledMap:
             gid = int(obj.get("gid", "0"))
             if gid & GID_MASK:
                 ts, local, _ = self.resolve(gid)
-                ts.used.add(local)
-                ts.used_by_object.add(local)
+                if check(ts, local, "タイルオブジェクト"):
+                    ts.used.add(local)
+                    ts.used_by_object.add(local)
         if templates:
             warn("%s: テンプレート (.tx) を使ったオブジェクトが %d 個あります。"
                  "テンプレート側は書き換えません" % (self.path, templates))
@@ -674,7 +692,11 @@ class TiledMap:
                     if ts.processable:
                         ts.load_image()
                         if local >= ts.count:
-                            raise ToolError("%s: GID %d がタイルセットの範囲外です" % (self.path, gid))
+                            if not self.clear_invalid:
+                                raise ToolError("%s: GID %d がタイルセットの範囲外です"
+                                                % (self.path, gid))
+                            cache[gid] = None  # 空のマスとして扱う
+                            return None
                         img = apply_flags(ts.cmp_tiles[local], flags_of(gid))
                         cache[gid] = (gid & ROT_HEX, img.size, digest(img))
                     else:
@@ -717,6 +739,8 @@ class TiledMap:
             base = new_first[id(ts)]
             if ts.mapping is None:
                 return (base + local) | (gid & FLAG_MASK)
+            if local >= ts.count and self.clear_invalid:
+                return 0
             nid, t = ts.new_local(local)
             if nid is None:
                 raise ToolError("%s: 使用中のタイルが削除されました (内部エラー)" % self.path)
@@ -797,6 +821,41 @@ def load_project(paths):
     return maps, tilesets
 
 
+def describe_tileset(ts, firstgids):
+    w, h = ts.sheet.size
+    lines = [
+        "  タイルセット: %s (firstgid=%s)" % (ts.label, ", ".join(sorted(set(firstgids)))),
+        "  画像: %s  %dx%d ピクセル" % (ts.image_path, w, h),
+        "  タイル %dx%d、margin=%d、spacing=%d → 横 %d 枚、画像に入るタイルは %d 枚 (ID 0〜%d)"
+        % (ts.tw, ts.th, ts.margin, ts.spacing, ts.columns, ts.count, ts.count - 1),
+        "  .tsx/.tmx の記載: tilecount=%s columns=%s 画像サイズ=%sx%s" % (
+            ts.elem.get("tilecount", "なし"), ts.elem.get("columns", "なし"),
+            ts.image_elem.get("width", "?"), ts.image_elem.get("height", "?")),
+        "  使われている範囲外のタイルID: 最大 %d" % ts.invalid_max,
+    ]
+    for (mapname, where), n in sorted(ts.invalid.items()):
+        lines.append("    %s の %s: %d マス" % (mapname, where, n))
+    return "\n".join(lines)
+
+
+def report_invalid(maps, tilesets, clear):
+    bad = [ts for ts in tilesets if ts.invalid]
+    if not bad:
+        return
+    parts = []
+    for ts in bad:
+        firstgids = [te.get("firstgid") for m in maps for _, t, te in m.tilesets if t is ts]
+        parts.append(describe_tileset(ts, firstgids))
+    text = "\n".join(parts)
+    if clear:
+        warn("タイルセット画像に無いタイル番号を使っているマスを空にします\n" + text)
+    else:
+        raise ToolError(
+            "マップが、タイルセット画像に入っていないタイル番号を使っています。\n" + text +
+            "\n\nタイルセット画像を作り直して小さくなった場合などに起きます (Tiled 上では空のマスになります)。"
+            "\nそのマスを空にしてよければ --clear-invalid を付けて実行してください。")
+
+
 def run(argv=None):
     ap = argparse.ArgumentParser(
         description="Tiled のタイルセットから同じ絵のタイルを 1 つにまとめ、マップを書き換えます。")
@@ -814,6 +873,8 @@ def run(argv=None):
                     help="プロパティや当たり判定が違っても絵が同じならまとめる")
     ap.add_argument("--columns", type=int, default=0,
                     help="出力するタイルセット画像の横のタイル数 (既定: 元と同じ)")
+    ap.add_argument("--clear-invalid", action="store_true",
+                    help="タイルセット画像の範囲外のタイル番号を使っているマスを空にする")
     ap.add_argument("--dry-run", action="store_true",
                     help="ファイルを書かずに結果だけ表示する")
     ap.add_argument("--no-verify", action="store_true",
@@ -829,7 +890,9 @@ def run(argv=None):
 
     maps, tilesets = load_project(paths)
     for m in maps:
+        m.clear_invalid = args.clear_invalid
         m.scan_usage()
+    report_invalid(maps, tilesets, args.clear_invalid)
 
     before_sigs = None
     if not args.no_verify and not args.dry_run:
